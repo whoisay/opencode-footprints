@@ -134,14 +134,17 @@ export function dimColor(hex: string, factor = 0.7): string {
   })
 }
 
-/** 时间线用到的六个语义色。 */
+/** 时间线用到的语义色。 */
 export type Palette = {
   text: string
   muted: string
   accent: string
   soft: string
   border: string
+  /** 遮罩/浮层底色：主题 raised.base */
   background: string
+  /** 选中行底色：主题 raised.high，比 raised.base 再亮一档才能看出整行高亮 */
+  selection: string
 }
 
 /**
@@ -168,5 +171,6 @@ export function derivePalette(theme: any, fallback: Palette): Palette {
     soft: desaturateTo(theme?.text?.faint, MAX_SAT, fallback.soft),
     border: desaturateTo(theme?.border?.base, MAX_SAT, fallback.border),
     background: desaturateTo(theme?.background?.raised?.base, MAX_SAT, fallback.background),
+    selection: desaturateTo(theme?.background?.raised?.high, MAX_SAT, fallback.selection),
   }
 }

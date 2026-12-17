@@ -33,23 +33,55 @@ export interface UserMessageLike {
   time: { created: number }
 }
 
-/** 计算字符串的终端显示宽度（CJK 记 2 列）。 */
+/**
+ * 判断一个 Unicode 码点在终端里是否占 2 列。
+ *
+ * 之前用「> 0xff 就是 2 列」一刀切，把 `…`、`─`、`●`、`◆` 这些
+ * 宽度为 1 的符号也当成 2 列：
+ * - 摘要明明还能多放 1 列内容，却提前截断；
+ * - 日期标题的横线填充用 displayWidth 推算时会被少算一半列数。
+ * 这里只把真正的全角/东亚宽字符和 emoji 记为 2 列，其余（含 UI 符号）按 1 列。
+ */
+function isWideCode(code: number): boolean {
+  return (
+    (code >= 0x1100 && code <= 0x115f) || // 谚文字母
+    (code >= 0x2e80 && code <= 0x303e) || // CJK 部首、符号和标点
+    (code >= 0x3041 && code <= 0x33ff) || // 假名、注音、CJK 兼容符号
+    (code >= 0x3400 && code <= 0x4dbf) || // CJK 扩展 A
+    (code >= 0x4e00 && code <= 0x9fff) || // CJK 基本区
+    (code >= 0xa000 && code <= 0xa4cf) || // 彝文
+    (code >= 0xac00 && code <= 0xd7a3) || // 谚文音节
+    (code >= 0xf900 && code <= 0xfaff) || // CJK 兼容表意文字
+    (code >= 0xfe30 && code <= 0xfe4f) || // CJK 兼容形式
+    (code >= 0xff00 && code <= 0xff60) || // 全角 ASCII / 标点
+    (code >= 0xffe0 && code <= 0xffe6) || // 全角货币符号
+    (code >= 0x1f000 && code <= 0x1faff) || // emoji 与麻将/扑克等符号
+    (code >= 0x20000 && code <= 0x3fffd) // CJK 扩展 B 及以后
+  )
+}
+
+/** 单个字符的终端显示宽度。 */
+export function charWidth(char: string): number {
+  return isWideCode(char.codePointAt(0) ?? 0) ? 2 : 1
+}
+
+/** 计算字符串的终端显示宽度（CJK 记 2 列，UI 符号记 1 列）。 */
 export function displayWidth(value: string): number {
   let width = 0
-  for (const char of value) width += (char.codePointAt(0) ?? 0) > 0xff ? 2 : 1
+  for (const char of value) width += charWidth(char)
   return width
 }
 
 /** 按终端显示宽度截断，超出时追加省略号。 */
 export function truncate(value: string, max: number): string {
   if (displayWidth(value) <= max) return value
-  // 省略号本身按 CJK 宽度算 2 列（U+2026 > 0xff），必须按它的实际宽度预留。
-  // 原来固定留 1 列，结果总比 max 宽一列，在窄面板里正好溢出一格。
-  const limit = Math.max(0, max - displayWidth("…"))
+  if (max <= 0) return ""
+  // 省略号 U+2026 在终端里只占 1 列，预留 1 列即可。
+  const limit = Math.max(0, max - 1)
   let out = ""
   let width = 0
   for (const char of value) {
-    const w = (char.codePointAt(0) ?? 0) > 0xff ? 2 : 1
+    const w = charWidth(char)
     if (width + w > limit) break
     out += char
     width += w
@@ -67,7 +99,9 @@ export function timelineNode(message: UserMessageLike): TimelineNode {
   return {
     id: message.id,
     created: message.time.created,
-    summary: truncate(first, 34),
+    // 摘要不再预截到 34 列：列表会按面板实际宽度再截断，
+    // 宽侧栏里预截太短会让每行都白白多出一截空白。
+    summary: truncate(first, 80),
     // 完整文本（多行合并成一段，便于折行显示），留 400 字上限防止极端长消息
     full: truncate(lines.join(" ") || first, 400),
   }
@@ -131,4 +165,17 @@ export function latestGroups(groups: readonly TimelineGroup[], nodeLimit: number
 /** 宿主跳转命令可定位的用户消息（与宿主实现一致：跳过空白文本消息）。 */
 export function navigable(node: UserMessageLike): boolean {
   return (node.text ?? "").trim().length > 0
+}
+
+/**
+ * 宿主会话区是否处于「贴底」（视口停在最新消息处）。
+ *
+ * 贴底时应选中最新那条用户消息。除了「剩余可滚不足半行」的常规贴底，
+ * 内容不足一屏（total <= view，根本没有滚动条）也算贴底——旧逻辑把这种
+ * 情况漏进了「按视口顶部反查」的分支，短会话里会一直选中第一条。
+ */
+export function viewportAtBottom(offset: number, total: number, view: number): boolean {
+  if (!(view > 0) || !Number.isFinite(offset) || !Number.isFinite(total)) return false
+  if (total <= view + 0.5) return true
+  return offset >= total - view - 0.5
 }

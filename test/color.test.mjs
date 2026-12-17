@@ -7,7 +7,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 
-import { desaturateTo, dimColor, FALLBACK, MAX_SAT, saturation, toRgb } from "../dist/color.js"
+import { derivePalette, desaturateTo, dimColor, FALLBACK, MAX_SAT, saturation, toRgb } from "../dist/color.js"
 
 // ---------- toRgb ----------
 
@@ -115,4 +115,39 @@ test("dimColor: 非法输入原样返回", () => {
 test("dimColor: 不会溢出到负数或超过 255", () => {
   assert.equal(dimColor("#ffffff", 1.5), "#ffffff")
   assert.equal(dimColor("#000000", 0.5), "#000000")
+})
+
+// ---------- derivePalette ----------
+
+const PALETTE_FALLBACK = {
+  text: "#111111",
+  muted: "#222222",
+  accent: "#333333",
+  soft: "#444444",
+  border: "#555555",
+  background: "#666666",
+  selection: "#777777",
+}
+
+test("derivePalette: 强调色取 action.primary.selected，选中底色取 raised.high", () => {
+  const theme = {
+    text: {
+      base: "#808080",
+      muted: "#909090",
+      faint: "#a0a0a0",
+      action: { primary: { selected: "#808080" } },
+    },
+    border: { base: "#707070" },
+    background: { raised: { base: "#606060", high: "#505050" } },
+  }
+  const palette = derivePalette(theme, PALETTE_FALLBACK)
+  assert.equal(palette.accent, "#808080")
+  assert.equal(palette.selection, "#505050")
+  assert.equal(palette.background, "#606060")
+  assert.equal(palette.soft, "#a0a0a0")
+})
+
+test("derivePalette: 主题缺字段时全部回退到兜底色", () => {
+  assert.deepEqual(derivePalette({}, PALETTE_FALLBACK), PALETTE_FALLBACK)
+  assert.deepEqual(derivePalette(undefined, PALETTE_FALLBACK), PALETTE_FALLBACK)
 })

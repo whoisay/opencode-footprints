@@ -17,6 +17,7 @@ import {
   sameTimelineNode,
   timelineNode,
   truncate,
+  viewportAtBottom,
   type TimelineGroup,
   type TimelineNode,
 } from "./timeline.js"
@@ -41,6 +42,21 @@ function perfNote(line: string) {
 }
 
 const COMMAND_ID = "footprints.toggle"
+
+/**
+ * 这些事件是模型流式输出时的增量事件（每个 token / 每次工具进度都会触发），
+ * 不会改变用户消息节点，直接忽略。之前只要事件以 message / session 开头就
+ * mergeLocal(true)，长会话里每个 token 都要重扫一遍全部用户消息。
+ */
+const STREAM_EVENT_PREFIXES = [
+  "message.part.delta",
+  "session.text.delta",
+  "session.reasoning.delta",
+  "session.tool.input.delta",
+  "session.tool.progress",
+  "session.step.streamed",
+  "session.compaction.delta",
+] as const
 
 type Settings = { visible: boolean; scrollStep: number }
 
@@ -180,6 +196,8 @@ const host = {
   detectResult: { atBottom: false } as { id?: string; atBottom: boolean },
   /** 上一次检测时的宿主 scrollTop。位置没变就不更新选中，这样点击后的选择能站住 */
   seenOffset: -1,
+  /** 上一次看到的节点集合签名（数量 + 最后一条 id）；节点增删时即使 scrollTop 没变也要重新判定 */
+  seenNodesSig: "",
   /** 跳转重入保护：一次跳转未完成时忽略新的点击 */
   jumping: false,
   /** 跳转期间及结束后一小段时间内，暂停「当前节点」自动检测 */
@@ -192,6 +210,7 @@ function resetHostState() {
   host.detectNodes = undefined
   host.detectResult = { atBottom: false }
   host.seenOffset = -1
+  host.seenNodesSig = ""
   host.jumping = false
   host.jumpingUntil = 0
 }
@@ -365,6 +384,7 @@ const FALLBACK_COLORS: Palette = {
   soft: "#8a7d6a", // 悬停摘要：暖灰棕，与琥珀/暖灰同源
   border: "#4a4238", // 分隔线：暖灰
   background: "#2a2622", // 遮罩：暖深灰
+  selection: "#3a332c", // 选中行底色：比遮罩亮一档的暖深灰
 }
 
 /**
@@ -524,19 +544,19 @@ function detectCurrentNode(
     if (!scroll) return { atBottom: false }
 
     const offset = scroll.scrollTop ?? 0
-    const lastId = nodes[nodes.length - 1]?.id ?? ""
-    const key = `${offset}|${nodes.length}|${lastId}`
-    if (key === host.detectKey && nodes === host.detectNodes) return host.detectResult
-
     const viewport = scroll.viewport ?? scroll
     const top = viewport.screenY ?? 0
     const view = viewport.height ?? 0
     const total = scroll.scrollHeight ?? 0
+    const lastId = nodes[nodes.length - 1]?.id ?? ""
+    // 缓存键带上 view/total：宿主窗口缩放或内容变高后即便 offset/节点没变也要重判
+    const key = `${offset}|${nodes.length}|${lastId}|${view}|${total}`
+    if (key === host.detectKey && nodes === host.detectNodes) return host.detectResult
 
     let result: { id?: string; atBottom: boolean }
 
-    // 严格贴底（剩余可滚不足半行）→ 直接算最新那条
-    if (view > 0 && total > view && offset >= total - view - 0.5) {
+    // 贴底（剩余可滚不足半行）或内容不足一屏（没有滚动条）→ 选中最新那条
+    if (viewportAtBottom(offset, total, view)) {
       result = { id: nodes[nodes.length - 1]?.id, atBottom: true }
     } else {
       // 视口顶部之上（含）的最后一条；滚到最顶上时退回第一条
@@ -568,18 +588,37 @@ function detectCurrentNode(
 }
 
 /**
- * 悬停浮层：按固定宽度折行，最多 4 行，超出部分用省略号。
- * 侧边栏一行放不下多少字，所以用浮层而不是挤在分隔线里。
+ * 悬停浮层：按终端显示宽度折行，最多 maxLines 行，超出部分用省略号收尾。
+ *
+ * 旧实现按 JS 字符数 slice，中文按 2 列、英文按 1 列，一行里中英混排时
+ * 要么提前换行留下大段空白，要么把行撑出面板。这里统一按 displayWidth 折行，
+ * 并且和列表用同一套列宽口径，窄面板里也不会溢出。
  */
 function wrapSummary(text: string, width: number, maxLines: number): string[] {
-  const lines: string[] = []
-  for (let i = 0; i < text.length && lines.length < maxLines; i += width) {
-    lines.push(text.slice(i, i + width))
+  const limit = Math.max(4, width)
+  const all: string[] = []
+  let current = ""
+  let used = 0
+  for (const char of text) {
+    const w = displayWidth(char)
+    if (used + w > limit && current.length > 0) {
+      all.push(current)
+      current = ""
+      used = 0
+    }
+    current += char
+    used += w
   }
-  if (text.length > width * maxLines && lines.length === maxLines) {
-    lines[maxLines - 1] = lines[maxLines - 1].slice(0, Math.max(0, width - 1)) + "…"
+  if (current.length > 0) all.push(current)
+  if (all.length <= maxLines) return all
+  const out = all.slice(0, maxLines)
+  // 超出 maxLines：最后一行挤掉尾部字符，留 1 列放省略号。
+  let last = out[maxLines - 1]
+  while (displayWidth(last) > limit - 1 && last.length > 0) {
+    last = Array.from(last).slice(0, -1).join("")
   }
-  return lines
+  out[maxLines - 1] = last + "…"
+  return out
 }
 
 /** 把毫秒跨度格式化成「3 天 8 小时」这种。 */
@@ -622,12 +661,20 @@ function UserNodesPanel(props: PanelProps) {
   // 鼠标悬停的节点：在标题下方那几行显示完整摘要（列表里只截断到 26 字符）
   const [hovered, setHovered] = createSignal<TimelineNode | undefined>(undefined)
   let hoverClear: ReturnType<typeof setTimeout> | undefined
-  // 自绘滚动条状态（内置滑块是整块字符，太粗；这里用 ASCII | 画）
-  const [bar, setBar] = createSignal({ top: 0, size: 0, visible: false })
-  // 自绘滚动条状态已移除；内置滚动条改为同色 + 1 列宽
+  // 自绘滚动条：平时隐藏，滚动时才亮出 2 格短滑块，约 1 秒后隐去。
+  // visible = 内容溢出可滚动；revealed = 当前是否实际绘制滑块。
+  const [bar, setBar] = createSignal({ top: 0, size: 0, visible: false, revealed: false })
+  // 滑块亮到什么时候（epoch ms）；lastBarOffset 用来发现 scrollTop 的变化（含自动跟随/程序滚动）
+  let barRevealUntil = 0
+  let lastBarOffset = -1
+  // 挂载/切会话后前 1.2 秒的位置变化来自 sticky 贴底/布局抖动，不算用户滚动，不亮滑块
+  let barArmedAt = Date.now() + 1200
   let timelineScroll: { focus: () => void; blur: () => void } | undefined
   let prevLocalCount = 0 // 本地缓存中用户消息数：下降（undo）触发全量重拉
   let initialSessionID = ""
+  // 按消息 id 缓存已构造的节点：消息/会话事件反复触发 mergeLocal 时，
+  // 没有变化的用户消息不必重复 split / trim / truncate。
+  const nodeCache = new Map<string, { text: string; files: number; created: number; node: TimelineNode }>()
 
   // 滚轮事件可能命中外层 sidebar 的 scrollbox（尤其是原生 hit grid 暂时没有
   // 命中内部内容时会回退到当前 focus）。面板本身铺满可视宽度并捕获滚轮，
@@ -636,7 +683,8 @@ function UserNodesPanel(props: PanelProps) {
     event.stopPropagation()
     // 用户手动滚动时间线：3 秒内不要被"宿主贴底"逻辑拉回最新
     manualScrollUntil = Date.now() + 3000
-    // 滚轮到达时立即重算滚动条位置，不等 50ms 定时器
+    // 滚轮一到就亮出短滑块（即使已经滚到顶/底，也给一次视觉反馈），不等 50ms 定时器
+    barRevealUntil = Date.now() + 1000
     updateBar()
     setTimeout(updateBar, 0)
   }
@@ -683,7 +731,17 @@ function UserNodesPanel(props: PanelProps) {
     let mutated = false
     const updates: TimelineNode[] = []
     for (const message of users) {
-      const node = timelineNode(message)
+      const text = message.text ?? ""
+      const files = message.files?.length ?? 0
+      const created = message.time.created
+      const cached = nodeCache.get(message.id)
+      let node: TimelineNode
+      if (cached && cached.text === text && cached.files === files && cached.created === created) {
+        node = cached.node
+      } else {
+        node = timelineNode(message)
+        nodeCache.set(message.id, { text, files, created, node })
+      }
       const existing = current.get(node.id)
       if (!existing) added = true
       else if (!sameTimelineNode(existing, node)) mutated = true
@@ -835,10 +893,17 @@ function UserNodesPanel(props: PanelProps) {
       manualScrollUntil = 0
       wasAtBottom = false
 
+      // 滚动条状态属于会话内展示，切会话时一并清空，并重新给 1.2 秒静默期
+      barRevealUntil = 0
+      lastBarOffset = -1
+      barArmedAt = Date.now() + 1200
+      setBar({ top: 0, size: 0, visible: false, revealed: false })
+
       initialSessionID = props.sessionID
       setInitialReady(false)
       setSelected("")
       prevLocalCount = 0
+      nodeCache.clear()
       setPool(new Map())
       mergeLocal(false)
       scheduleFetch("all")
@@ -850,6 +915,8 @@ function UserNodesPanel(props: PanelProps) {
   const stopListen = props.context.data.listen(({ details }) => {
     const type = (details as { type?: unknown } | undefined)?.type
     if (typeof type !== "string") return
+    // 流式增量事件（每 token 一次）与用户消息节点无关，忽略，见 STREAM_EVENT_PREFIXES 注释
+    if (STREAM_EVENT_PREFIXES.some((prefix) => type.startsWith(prefix))) return
     if (!type.startsWith("message") && !type.startsWith("session")) return
     mergeLocal(true)
   })
@@ -888,15 +955,35 @@ function UserNodesPanel(props: PanelProps) {
       host.seenOffset = -1
     }
 
-    // 只在宿主滚动位置真的变化时才重新判定"当前节点"。
-    // 位置没变 → 保持现状（点击跳转后的选择不会被自动检测覆盖）。
+    // 节点集合签名：新增/移除用户消息时，即使 scrollTop 没变也要重新判定。
+    // 用户刚发出消息时宿主往往还没滚动，只看 offset 会漏掉这次变化，
+    // 表现为「列表新增了，但圆点还停在上一条，直到模型输出/页面滚动才跳过去」。
+    const nodesNow = readyNodes()
+    const last = nodesNow[nodesNow.length - 1]
+    const sig = last ? `${nodesNow.length}|${last.id}` : ""
+    const nodesChanged = sig !== host.seenNodesSig
+    if (nodesChanged) host.seenNodesSig = sig
+
     const scroll = getHostScroll(props.context, timelineScroll) as any
     const offset = typeof scroll?.scrollTop === "number" ? scroll.scrollTop : -1
-    if (offset === host.seenOffset) return
+    // 位置和节点集合都没变 → 保持现状（点击跳转后的选择不会被自动检测覆盖）。
+    if (offset === host.seenOffset && !nodesChanged) return
+
+    // 原本贴底时新增了节点（用户刚发出一条消息）：立刻选中最新那条，
+    // 不等宿主把 scrollTop 滚到底、也不等模型开始输出。
+    if (nodesChanged && wasAtBottom && last) {
+      host.seenOffset = offset
+      if (last.id !== selected()) {
+        setSelected(last.id)
+        revealNode(last.id)
+      }
+      return
+    }
+
     host.seenOffset = offset
 
     const detectStart = performance.now()
-    const found = detectCurrentNode(props.context, readyNodes(), timelineScroll)
+    const found = detectCurrentNode(props.context, nodesNow, timelineScroll)
     // TEMP perf probe：正常一次遍历约 30ms，只有明显异常时才记录，
     // 否则每次滚动都写一行，日志会一直长。
     const detectCost = performance.now() - detectStart
@@ -923,21 +1010,36 @@ function UserNodesPanel(props: PanelProps) {
     }
   }, 150)
 
-  // 自绘滚动条：按 scrollTop / scrollHeight 算滑块位置与长度
+  // 自绘滚动条：按 scrollTop / scrollHeight 算滑块位置；平时隐藏，滚动后短暂亮起
   function updateBar() {
     const scroll = timelineScroll as any
     if (!scroll || typeof scroll.scrollTop !== "number" || typeof scroll.scrollHeight !== "number") return
     const view = panelHeight()
     const total = scroll.scrollHeight
+    const now = Date.now()
     if (total > view) {
-      const size = Math.max(1, Math.round((view * view) / total))
+      // 短滑块：最多 2 格高，只当滚动位置指示。按比例算会随着内容变多变长，
+      // 在 10 行高的面板里拖出 6、7 格，抢走列表的注意力。
+      const size = Math.max(1, Math.min(2, Math.round((view * view) / total)))
       const maxTop = Math.max(0, view - size)
       const range = Math.max(1, total - view)
       const top = Math.min(maxTop, Math.max(0, Math.round((scroll.scrollTop / range) * maxTop)))
+      // 程序滚动（点击跳转、自动跟随）也会改 scrollTop：位置变了就重新亮起约 1 秒。
+      // 挂载后前 1.2 秒的位置变化来自 sticky 贴底和布局抖动，不算用户滚动，不亮滑块。
+      if (lastBarOffset !== scroll.scrollTop) {
+        if (lastBarOffset >= 0 && now > barArmedAt) {
+          barRevealUntil = Math.max(barRevealUntil, now + 1000)
+        }
+        lastBarOffset = scroll.scrollTop
+      }
+      const revealed = now < barRevealUntil
       const prev = bar()
-      if (prev.top !== top || prev.size !== size || !prev.visible) setBar({ top, size, visible: true })
-    } else if (bar().visible) {
-      setBar({ top: 0, size: 0, visible: false })
+      if (prev.top !== top || prev.size !== size || !prev.visible || prev.revealed !== revealed) {
+        setBar({ top, size, visible: true, revealed })
+      }
+    } else {
+      lastBarOffset = -1
+      if (bar().visible || bar().revealed) setBar({ top: 0, size: 0, visible: false, revealed: false })
     }
   }
   // 滚轮事件里立即刷新（不等定时器），50ms 轮询只做键盘翻页/程序滚动的兜底
@@ -993,13 +1095,17 @@ function UserNodesPanel(props: PanelProps) {
   /** 单个节点行（滚动 / 静态两种容器共用）。 */
   function NodeRow(propsRow: { node: TimelineNode }) {
     const active = createMemo(() => selected() === propsRow.node.id)
-    // 摘要可用列数：总宽 - 时间(5) - 两个 gap(2) - 圆点(1) - 安全余量(1)。
+    // 摘要可用列数：内容宽 - 时间(5) - 两个 gap(2) - 圆点(1) - 安全余量(1)。
     // 余量是给「宽度测量晚一帧」兜底的，宁可少显示一个字，也不要换行。
     const summaryLimit = () => Math.max(8, panelWidth() - 5 - 2 - 1 - 1)
+    const summary = () => truncate(propsRow.node.summary, summaryLimit())
     return (
       <box
         flexDirection="row"
         gap={1}
+        height={1}
+        // 当前节点整行垫一层主题的 raised.high 表面色，扫一眼就能定位
+        backgroundColor={active() ? palette().selection : undefined}
         onMouseUp={() => {
           const id = propsRow.node.id
           setSelected(id)
@@ -1022,18 +1128,30 @@ function UserNodesPanel(props: PanelProps) {
         }}
       >
         <text fg={palette().muted}>{formatTime(propsRow.node.created)}</text>
-        <text fg={active() ? palette().accent : palette().muted}>{active() ? "●" : "─"}</text>
-        <text fg={active() ? palette().accent : palette().text}>
-          {truncate(propsRow.node.summary, summaryLimit())}
+        {/* 未选中时用更轻的 border 色画连接线，选中时才用主色圆点 */}
+        <text fg={active() ? palette().accent : palette().border}>{active() ? "●" : "─"}</text>
+        <text fg={palette().text}>
+          {active() ? <b>{summary()}</b> : summary()}
         </text>
       </box>
     )
   }
 
   function DateGroup(propsGroup: { group: TimelineGroup }) {
+    const meta = () => `· ${propsGroup.group.nodes.length} 条`
+    // 日期 + 条数之后用细线填满到右侧，日期标题行不再整行抢主色
+    const rule = () => Math.max(0, panelWidth() - displayWidth(propsGroup.group.label) - displayWidth(meta()) - 2)
     return (
       <box flexDirection="column">
-        <text fg={palette().accent}>{`── ${propsGroup.group.label} ──`}</text>
+        <box flexDirection="row" height={1} gap={1}>
+          <text fg={palette().accent}>
+            <b>{propsGroup.group.label}</b>
+          </text>
+          <text fg={palette().muted}>{meta()}</text>
+          <Show when={rule() > 0}>
+            <text fg={palette().border}>{"─".repeat(rule())}</text>
+          </Show>
+        </box>
         <For each={propsGroup.group.nodes}>{(node) => <NodeRow node={node} />}</For>
       </box>
     )
@@ -1062,14 +1180,31 @@ function UserNodesPanel(props: PanelProps) {
       onMouseDown={focusTimelineScroll}
     >
       <box flexDirection="row" gap={1}>
-        <text fg={palette().accent}>{"◆ 足迹"}</text>
+        <text fg={palette().accent}>{"◆"}</text>
+        <text fg={palette().text}>
+          <b>{"足迹"}</b>
+        </text>
         <text fg={palette().muted}>{initialReady() ? `(${readyNodes().length})` : "(加载中…)"}</text>
       </box>
-      {/* 固定占 2 行：不悬停时显示跨度 + 日期切换，悬停时整块换成摘要 */}
+      {/* 固定占 2 行：不悬停时显示日期切换 + 跨度，悬停时整块换成摘要 */}
       <Show
         when={hovered()}
         fallback={
           <box flexDirection="column" height={2}>
+            <box flexDirection="row" gap={1} height={1}>
+              <text fg={palette().muted} onMouseUp={() => jumpToDay(-1)}>
+                {"◀"}
+              </text>
+              <text fg={palette().accent}>
+                <b>{groups()[dayCursor()]?.label ?? "—"}</b>
+              </text>
+              <text fg={palette().muted} onMouseUp={() => jumpToDay(1)}>
+                {"▶"}
+              </text>
+              <text fg={palette().muted}>
+                {groups().length > 0 ? `${dayCursor() + 1}/${groups().length}` : ""}
+              </text>
+            </box>
             <text fg={palette().muted} height={1} overflow="hidden">
               {(() => {
                 const list = readyNodes()
@@ -1079,18 +1214,6 @@ function UserNodesPanel(props: PanelProps) {
                 return `跨度 ${formatSpan(ms)}`
               })()}
             </text>
-            <box flexDirection="row" gap={1} height={1}>
-              <text fg={palette().muted} onMouseUp={() => jumpToDay(-1)}>
-                {"◀"}
-              </text>
-              <text fg={palette().accent}>{groups()[dayCursor()]?.label ?? "—"}</text>
-              <text fg={palette().muted} onMouseUp={() => jumpToDay(1)}>
-                {"▶"}
-              </text>
-              <text fg={palette().border}>
-                {groups().length > 0 ? `${dayCursor() + 1}/${groups().length}` : ""}
-              </text>
-            </box>
           </box>
         }
       >
@@ -1098,7 +1221,7 @@ function UserNodesPanel(props: PanelProps) {
           <For each={[0, 1]}>
             {(i) => (
               <text fg={palette().soft} height={1} overflow="hidden">
-                {wrapSummary(hovered()!.full, 30, 2)[i] ?? ""}
+                {wrapSummary(hovered()!.full, Math.max(12, panelWidth()), 2)[i] ?? ""}
               </text>
             )}
           </For>
@@ -1134,10 +1257,11 @@ function UserNodesPanel(props: PanelProps) {
                 <For each={shownGroups()}>{(group) => <DateGroup group={group} />}</For>
               </box>
             </scrollbox>
-            {/* 右侧自绘滚动条：往内缩一列，避开侧边栏自身的滚动条 */}
+            {/* 右侧自绘滚动条：放在最右一列（根的右 padding 上），
+                不挤摘要文本，也和侧边栏自身的滚动条错开 */}
             <box
               position="absolute"
-              right={1}
+              right={0}
               top={0}
               width={1}
               height={panelHeight()}
@@ -1150,9 +1274,9 @@ function UserNodesPanel(props: PanelProps) {
                   // 直接写 const on = ... 只会求值一次。
                   const on = createMemo(() => {
                     const b = bar()
-                    return b.visible && i >= b.top && i < b.top + b.size
+                    return b.revealed && i >= b.top && i < b.top + b.size
                   })
-                  return <text fg={palette().accent}>{on() ? "▌" : " "}</text>
+                  return <text fg={palette().muted}>{on() ? "▌" : " "}</text>
                 }}
               </For>
             </box>

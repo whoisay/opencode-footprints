@@ -20,6 +20,7 @@ import {
   sameTimelineNode,
   timelineNode,
   truncate,
+  viewportAtBottom,
 } from "../dist/timeline.js"
 
 /** 造一条用户消息。 */
@@ -233,4 +234,41 @@ test("navigable: 纯空白消息宿主会跳过，所以不可定位", () => {
 
 test("navigable: 只有附件的消息不可定位", () => {
   assert.equal(navigable(msg("m", 1, "", [{}])), false)
+})
+
+// ---------- UI 符号宽度 ----------
+
+test("displayWidth: 省略号/横线/圆点等 UI 符号按 1 列算", () => {
+  assert.equal(displayWidth("…"), 1)
+  assert.equal(displayWidth("─"), 1)
+  assert.equal(displayWidth("●"), 1)
+  assert.equal(displayWidth("…a中"), 4)
+})
+
+test("truncate: 省略号只占 1 列，同样宽度能多放 1 列内容", () => {
+  // "五个中文字" = 10 列；max=9 时应输出 4 个汉字（8 列）+ 省略号（1 列）= 9 列
+  const out = truncate("五个中文字", 9)
+  assert.equal(out, "五个中文…")
+  assert.equal(displayWidth(out), 9)
+})
+
+// ---------- viewportAtBottom（贴底判定） ----------
+
+test("viewportAtBottom: 滚动到底部（剩余不足半行）算贴底", () => {
+  assert.equal(viewportAtBottom(60, 100, 40), true)
+  assert.equal(viewportAtBottom(59.5, 100, 40), true)
+  assert.equal(viewportAtBottom(59.4, 100, 40), false)
+  assert.equal(viewportAtBottom(0, 100, 40), false)
+})
+
+test("viewportAtBottom: 内容不足一屏没有滚动条，也算贴底", () => {
+  assert.equal(viewportAtBottom(0, 30, 40), true)
+  assert.equal(viewportAtBottom(0, 40, 40), true)
+  assert.equal(viewportAtBottom(0, 40.4, 40), true)
+})
+
+test("viewportAtBottom: 未布局或非法值一律不算贴底", () => {
+  assert.equal(viewportAtBottom(0, 100, 0), false)
+  assert.equal(viewportAtBottom(Number.NaN, 100, 40), false)
+  assert.equal(viewportAtBottom(0, Number.NaN, 40), false)
 })
