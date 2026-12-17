@@ -641,7 +641,7 @@ function formatSpan(ms: number): string {
  * 存的 Map 与节点都是不可变快照（后续更新总是换新 Map），共享引用安全。
  */
 const SESSION_CACHE_LIMIT = 8
-type SessionCache = { pool: Map<string, TimelineNode>; ready: boolean }
+type SessionCache = { pool: Map<string, TimelineNode>; ready: boolean; selected: string }
 const sessionCache = new Map<string, SessionCache>()
 
 function readSessionCache(sessionID: string | undefined): SessionCache | undefined {
@@ -654,10 +654,15 @@ function readSessionCache(sessionID: string | undefined): SessionCache | undefin
   return hit
 }
 
-function writeSessionCache(sessionID: string | undefined, pool: Map<string, TimelineNode>, ready: boolean) {
+function writeSessionCache(
+  sessionID: string | undefined,
+  pool: Map<string, TimelineNode>,
+  ready: boolean,
+  selected: string,
+) {
   if (!sessionID) return
   sessionCache.delete(sessionID)
-  sessionCache.set(sessionID, { pool, ready })
+  sessionCache.set(sessionID, { pool, ready, selected })
   while (sessionCache.size > SESSION_CACHE_LIMIT) {
     const oldest = sessionCache.keys().next().value
     if (oldest === undefined) break
@@ -685,7 +690,9 @@ function UserNodesPanel(props: PanelProps) {
   // 初次打开时先不要把 TUI 的懒加载窗口直接画出来，避免 5 条本地缓存先闪现、
   // 服务端全量回来后又变成 10 条。全量请求失败时仍会揭示本地缓存作为兜底。
   const [initialReady, setInitialReady] = createSignal(cachedAtMount?.ready ?? false)
-  const [selected, setSelected] = createSignal<string>("")
+  // 选中行也随会话缓存恢复：否则重建后的第一帧 selected 为空，要等 150ms 的 follow 定时器
+  // 跑完才重新高亮当前消息，切回来时会看到选中底色闪一下。
+  const [selected, setSelected] = createSignal<string>(cachedAtMount?.selected ?? "")
   // 日期跳转游标：-1 = 跟随最后一天，非负 = 用户选定的分组索引
   const [dayIndex, setDayIndex] = createSignal(-1)
   // 用户手动滚时间线后 3 秒内，不要被"宿主贴底"逻辑拉回最新
@@ -735,7 +742,7 @@ function UserNodesPanel(props: PanelProps) {
   /** 把当前面板的数据写进会话缓存（key 以当前面板正在显示的会话为准）。 */
   function saveSessionCache() {
     const sessionID = initialSessionID || props.sessionID
-    writeSessionCache(sessionID, untrack(pool), untrack(initialReady))
+    writeSessionCache(sessionID, untrack(pool), untrack(initialReady), untrack(selected))
   }
 
   function finishInitialLoad(sessionID: string) {
@@ -951,15 +958,16 @@ function UserNodesPanel(props: PanelProps) {
       // 没看过的会话仍走「加载中 → 全量拉取」。
       const cached = readSessionCache(sessionID)
       initialSessionID = sessionID
-      setSelected("")
       prevLocalCount = 0
       nodeCache.clear()
       if (cached) {
         setPool(new Map(cached.pool))
         setInitialReady(cached.ready)
+        setSelected(cached.selected ?? "")
       } else {
         setPool(new Map())
         setInitialReady(false)
+        setSelected("")
       }
       mergeLocal(false)
       scheduleFetch("all")
