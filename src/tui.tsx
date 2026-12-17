@@ -632,6 +632,39 @@ function formatSpan(ms: number): string {
   return `${day} 天 ${hour % 24} 小时`
 }
 
+/**
+ * 会话级缓存（模块级，插件进程内有效）。
+ *
+ * 宿主在切换会话时会重建侧边栏组件（进子会话、回主会话两次都会），组件内的 pool /
+ * initialReady 随之清零。把看过的会话留一份，切回同一会话时先立刻显示上次的时间线，
+ * 再在后台静默全量刷新，避免每次返回都闪一下「正在加载用户消息…」。
+ * 存的 Map 与节点都是不可变快照（后续更新总是换新 Map），共享引用安全。
+ */
+const SESSION_CACHE_LIMIT = 8
+type SessionCache = { pool: Map<string, TimelineNode>; ready: boolean }
+const sessionCache = new Map<string, SessionCache>()
+
+function readSessionCache(sessionID: string | undefined): SessionCache | undefined {
+  if (!sessionID) return undefined
+  const hit = sessionCache.get(sessionID)
+  if (!hit) return undefined
+  // 命中的会话移到末尾：超限时淘汰最久没看的
+  sessionCache.delete(sessionID)
+  sessionCache.set(sessionID, hit)
+  return hit
+}
+
+function writeSessionCache(sessionID: string | undefined, pool: Map<string, TimelineNode>, ready: boolean) {
+  if (!sessionID) return
+  sessionCache.delete(sessionID)
+  sessionCache.set(sessionID, { pool, ready })
+  while (sessionCache.size > SESSION_CACHE_LIMIT) {
+    const oldest = sessionCache.keys().next().value
+    if (oldest === undefined) break
+    sessionCache.delete(oldest)
+  }
+}
+
 /** 侧边栏面板「足迹」：当前会话的用户消息节点列表（固定行高，剩余的可滚轮滚动）。 */
 function UserNodesPanel(props: PanelProps) {
   // 主题换色时重算调色板。context.theme 是响应式的，这里读一次就能订阅上；
@@ -642,14 +675,16 @@ function UserNodesPanel(props: PanelProps) {
 
   // 节点池：id → 紧凑时间线节点。TUI 本地缓存只有"已加载窗口"（向上滚动才分页加载更早的），
   // 所以本地缓存负责实时增量，全量历史由 client.message.list 直接向服务端分页拉取。
-  const [pool, setPool] = createSignal<Map<string, TimelineNode>>(new Map())
+  // 初始值取会话缓存：组件被宿主重建时先用上次的数据渲染，后台再刷新。
+  const cachedAtMount = readSessionCache(props.sessionID)
+  const [pool, setPool] = createSignal<Map<string, TimelineNode>>(new Map(cachedAtMount?.pool ?? []))
   // 面板实测宽度，只用来算摘要的截断上限。不手工拼空格，避免差一格就换行。
   // 初值取保守的 30：万一 onSizeChange 没触发，摘要上限只有 21 列，宁可少显示也不要换行。
   const [panelWidth, setPanelWidth] = createSignal(30)
   let rootEl: any
   // 初次打开时先不要把 TUI 的懒加载窗口直接画出来，避免 5 条本地缓存先闪现、
   // 服务端全量回来后又变成 10 条。全量请求失败时仍会揭示本地缓存作为兜底。
-  const [initialReady, setInitialReady] = createSignal(false)
+  const [initialReady, setInitialReady] = createSignal(cachedAtMount?.ready ?? false)
   const [selected, setSelected] = createSignal<string>("")
   // 日期跳转游标：-1 = 跟随最后一天，非负 = 用户选定的分组索引
   const [dayIndex, setDayIndex] = createSignal(-1)
@@ -697,8 +732,17 @@ function UserNodesPanel(props: PanelProps) {
     timelineScroll?.blur()
   }
 
+  /** 把当前面板的数据写进会话缓存（key 以当前面板正在显示的会话为准）。 */
+  function saveSessionCache() {
+    const sessionID = initialSessionID || props.sessionID
+    writeSessionCache(sessionID, untrack(pool), untrack(initialReady))
+  }
+
   function finishInitialLoad(sessionID: string) {
-    if (props.sessionID === sessionID && initialSessionID === sessionID) setInitialReady(true)
+    if (props.sessionID === sessionID && initialSessionID === sessionID) {
+      setInitialReady(true)
+      saveSessionCache()
+    }
   }
 
   function mergeNodes(values: Iterable<TimelineNode>) {
@@ -712,6 +756,7 @@ function UserNodesPanel(props: PanelProps) {
       }
       return next ?? prev
     })
+    saveSessionCache()
   }
 
   /** 合并本地缓存增量；新增走增量同步，undo 才请求权威全量历史。 */
@@ -885,8 +930,11 @@ function UserNodesPanel(props: PanelProps) {
   // 体内除 sessionID 外一律 untrack：hostUsers/mergeLocal 会读宿主响应式数据库，
   // 不切断订阅的话流式期间 effect 会被消息更新反复触发（重挂载刷屏）。
   createEffect(() => {
-    props.sessionID
+    const sessionID = props.sessionID
     untrack(() => {
+      // 切走前先把旧会话的数据存进缓存，切回来时能立即显示
+      if (initialSessionID && initialSessionID !== sessionID) saveSessionCache()
+
       // 跨会话的模块级缓存必须清空：宿主的 scrollbox 会重建，
       // 旧缓存的 scrollTop 若恰好和新会话相同，会让检测永久短路。
       resetHostState()
@@ -899,12 +947,20 @@ function UserNodesPanel(props: PanelProps) {
       barArmedAt = Date.now() + 1200
       setBar({ top: 0, size: 0, visible: false, revealed: false })
 
-      initialSessionID = props.sessionID
-      setInitialReady(false)
+      // 看过的会话：直接复用缓存里的时间线与 ready 状态立即渲染，再后台全量刷新；
+      // 没看过的会话仍走「加载中 → 全量拉取」。
+      const cached = readSessionCache(sessionID)
+      initialSessionID = sessionID
       setSelected("")
       prevLocalCount = 0
       nodeCache.clear()
-      setPool(new Map())
+      if (cached) {
+        setPool(new Map(cached.pool))
+        setInitialReady(cached.ready)
+      } else {
+        setPool(new Map())
+        setInitialReady(false)
+      }
       mergeLocal(false)
       scheduleFetch("all")
     })
@@ -1046,6 +1102,7 @@ function UserNodesPanel(props: PanelProps) {
   const syncBar = setInterval(updateBar, 50)
 
   onCleanup(() => {
+    saveSessionCache()
     stopListen()
     clearInterval(poll)
     clearInterval(follow)
